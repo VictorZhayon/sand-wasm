@@ -1,0 +1,10 @@
+/// Standalone freestanding WebAssembly falling-sand simulation in Blood.
+/// Zero host imports, zero GC, zero `unsafe`.
+Package {
+    name: "sand"
+    src: "."
+    entry: "sand.sand_root"
+    caps: []
+    test_caps: []
+    ffi: Ffi { symbols: ["sand_*"] }
+}
