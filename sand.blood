@@ -49,7 +49,7 @@ fn buffers_valid(w: u32, h: u32, cells_len: u64, meta_len: u64, stamp_len: u64) 
 }
 
 fn set_cell(mut cells: [u8], mut meta: [u8], idx: u64, mat: Material, shade: u8) {
-    cells[idx] = mat
+    cells[idx] = mat.to_u8()
     meta[idx] = shade
 }
 
