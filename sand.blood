@@ -104,11 +104,18 @@ fn render_cell(mut pixels: [u8], idx: u64, mat: u8, meta_val: u8, tick: u32) {
             2 => write_rgba(mut pixels, idx, 122u8, 126u8, 136u8)
             _ => write_rgba(mut pixels, idx, 88u8, 92u8, 102u8)
         }
-        4 => match s {
-            0 => write_rgba(mut pixels, idx, 138u8, 86u8, 48u8)
-            1 => write_rgba(mut pixels, idx, 122u8, 74u8, 40u8)
-            2 => write_rgba(mut pixels, idx, 152u8, 96u8, 54u8)
-            _ => write_rgba(mut pixels, idx, 112u8, 68u8, 36u8)
+        4 => {
+            if (meta_val & 128u8) != 0u8 {
+                let glow: u8 = ((idx.to_u32() + tick) & 3u32).to_u8()
+                write_rgba(mut pixels, idx, 210u8 + glow * 12u8, 86u8 + glow * 14u8, 28u8)
+            } else {
+                match s {
+                    0 => write_rgba(mut pixels, idx, 138u8, 86u8, 48u8)
+                    1 => write_rgba(mut pixels, idx, 122u8, 74u8, 40u8)
+                    2 => write_rgba(mut pixels, idx, 152u8, 96u8, 54u8)
+                    _ => write_rgba(mut pixels, idx, 112u8, 68u8, 36u8)
+                }
+            }
         }
         5 => {
             let heat: u8 = meta_val
@@ -277,17 +284,38 @@ fn step_water(mut cells: [u8], mut meta: [u8], mut stamp: [u8], x: u32, y: u32, 
 }
 
 fn try_ignite(mut cells: [u8], mut meta: [u8], mut stamp: [u8], idx: u64, tick_tag: u8, rng: u32) {
-    if cells[idx] == MAT_WOOD && (rng & 31u32) == 0u32 {
-        set_cell(mut cells, mut meta, idx, MAT_FIRE, (150u32 + (rng % 95u32)).to_u8())
+    if cells[idx] == MAT_WOOD && (meta[idx] & 128u8) == 0u8 && (rng & 31u32) == 0u32 {
+        meta[idx] = (meta[idx] & 3u8) | 128u8
         stamp[idx] = tick_tag
-    } else if cells[idx] == MAT_WATER {
-        // Water extinguishes neighbor contact gently via caller.
+    }
+}
+
+fn step_ember(mut cells: [u8], mut meta: [u8], mut stamp: [u8], x: u32, y: u32, w: u32, h: u32, tick_tag: u8, rng: u32) {
+    let idx = cell_idx(x, y, w)
+    // Water cools a glowing ember back into ordinary wood.
+    let wet: bool = false
+    if x > 0u32 && cells[cell_idx(x - 1u32, y, w)] == MAT_WATER { wet = true }
+    if x + 1u32 < w && cells[cell_idx(x + 1u32, y, w)] == MAT_WATER { wet = true }
+    if y > 0u32 && cells[cell_idx(x, y - 1u32, w)] == MAT_WATER { wet = true }
+    if y + 1u32 < h && cells[cell_idx(x, y + 1u32, w)] == MAT_WATER { wet = true }
+    if wet {
+        meta[idx] = meta[idx] & 3u8
+        stamp[idx] = tick_tag
+        return
+    }
+    if y > 0u32 && (rng & 3u32) == 0u32 {
+        let up = cell_idx(x, y - 1u32, w)
+        if cells[up] == MAT_EMPTY {
+            let life: u8 = (150u32 + (rng % 100u32)).to_u8()
+            set_cell(mut cells, mut meta, up, MAT_FIRE, life)
+            stamp[up] = tick_tag
+        }
     }
 }
 
 fn step_fire(mut cells: [u8], mut meta: [u8], mut stamp: [u8], x: u32, y: u32, w: u32, h: u32, tick_tag: u8, rng: u32) {
     let idx = cell_idx(x, y, w)
-    let decay: u8 = (6u32 + (rng % 10u32)).to_u8()
+    let decay: u8 = (5u32 + (rng % 8u32)).to_u8()
     if meta[idx] <= decay {
         set_cell(mut cells, mut meta, idx, MAT_EMPTY, 0u8)
         stamp[idx] = tick_tag
@@ -361,6 +389,9 @@ pub fn step_grid(mut cells: [u8], mut meta: [u8], mut stamp: [u8], mut pixels: [
                 } else if mat == MAT_WATER {
                     let rng = hash_coords(x, y, tick ^ 0x55aa_55aau32)
                     step_water(mut cells, mut meta, mut stamp, x, y, w, h, tick_tag, rng)
+                } else if mat == MAT_WOOD && (meta[idx] & 128u8) != 0u8 {
+                    let rng = hash_coords(x, y, tick ^ 0x7f4a_7c15u32)
+                    step_ember(mut cells, mut meta, mut stamp, x, y, w, h, tick_tag, rng)
                 } else if mat == MAT_FIRE {
                     let rng = hash_coords(x, y, tick ^ 0x3c6e_f372u32)
                     step_fire(mut cells, mut meta, mut stamp, x, y, w, h, tick_tag, rng)
@@ -432,10 +463,26 @@ pub fn load_preset(mut cells: [u8], mut meta: [u8], mut stamp: [u8], mut pixels:
         paint_disc(mut cells, mut meta, w, h, cx - 18, hi / 3 - 12, 10u32, MAT_WATER, 99u32)
         paint_disc(mut cells, mut meta, w, h, cx + 24, hi / 2 - 10, 9u32, MAT_SAND, 77u32)
     } else {
-        // Campfire: stone hearth, wooden logs, flickering flames.
+        // Campfire: stone hearth, wooden logs, glowing embers, flickering flames.
         draw_line(mut cells, mut meta, w, h, cx - 40, hi - 18, cx + 40, hi - 18, 2u32, MAT_STONE)
         draw_line(mut cells, mut meta, w, h, cx - 24, hi - 24, cx + 24, hi - 24, 3u32, MAT_WOOD)
         draw_line(mut cells, mut meta, w, h, cx - 16, hi - 30, cx + 16, hi - 30, 3u32, MAT_WOOD)
+        // Mark the top face of the logs as glowing embers so the fire stays alive until watered.
+        let ey: i32 = 1
+        while ey < hi {
+            let ex: i32 = cx - 18
+            while ex <= cx + 18 {
+                if ex >= 0 && ex < wi {
+                    let idx = cell_idx(ex.to_u32(), ey.to_u32(), w)
+                    let above = cell_idx(ex.to_u32(), (ey - 1).to_u32(), w)
+                    if cells[idx] == MAT_WOOD && cells[above] == MAT_EMPTY {
+                        meta[idx] = (meta[idx] & 3u8) | 128u8
+                    }
+                }
+                ex += 1
+            }
+            ey += 1
+        }
         paint_disc(mut cells, mut meta, w, h, cx - 8, hi - 38, 6u32, MAT_FIRE, 123u32)
         paint_disc(mut cells, mut meta, w, h, cx + 8, hi - 38, 6u32, MAT_FIRE, 456u32)
         paint_disc(mut cells, mut meta, w, h, cx, hi - 42, 7u32, MAT_FIRE, 789u32)
