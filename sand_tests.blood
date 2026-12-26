@@ -133,3 +133,31 @@ test "fire eventually burns out without leaving dangling cells" {
     }
     assert count_material(cells.view_of(), w, h, MAT_FIRE) == 0u32
 }
+
+test "campfire preset keeps burning via glowing embers" {
+    let w: u32 = 100u32
+    let h: u32 = 80u32
+    let n: u64 = w.to_u64() * h.to_u64()
+    let (cells, meta, stamp, pixels) = make_grid(w, h)
+    load_preset(
+        mut cells.items.slice_mut(0u64, n),
+        mut meta.items.slice_mut(0u64, n),
+        mut stamp.items.slice_mut(0u64, n),
+        mut pixels.items.slice_mut(0u64, n * 4u64),
+        w,
+        h,
+        2u32,
+    )
+    for t in 0..90u32 {
+        step_grid(
+            mut cells.items.slice_mut(0u64, n),
+            mut meta.items.slice_mut(0u64, n),
+            mut stamp.items.slice_mut(0u64, n),
+            mut pixels.items.slice_mut(0u64, n * 4u64),
+            w,
+            h,
+            t,
+        )
+    }
+    assert count_material(cells.view_of(), w, h, MAT_FIRE) > 0u32
+}
