@@ -1,0 +1,499 @@
+/// Falling-sand cellular automaton compiled to freestanding WebAssembly.
+///
+/// Grid layout (zero heap allocation per frame):
+/// - `cells`:  `w * h` bytes holding material IDs (`0..=5`)
+/// - `meta`:   `w * h` bytes holding per-cell visual shade (`0..=3`) or fire lifetime (`0..=255`)
+/// - `stamp`:  `w * h` bytes preventing double-updates inside a single tick
+/// - `pixels`: `w * h * 4` bytes of RGBA8 pixels read directly from Wasm linear memory
+///
+/// Every exported slice crosses the wasm32 C ABI as `(ptr: i32, len: i32)`.
+namespace sand
+
+pub const MAT_EMPTY: u8 = 0
+pub const MAT_SAND: u8 = 1
+pub const MAT_WATER: u8 = 2
+pub const MAT_STONE: u8 = 3
+pub const MAT_WOOD: u8 = 4
+pub const MAT_FIRE: u8 = 5
+
+pub type Material = u8 where self <= 5
+pub type BrushRadius = u32 where self >= 1 && self <= 12
+
+// ── Deterministic PRNG (wrapping arithmetic) ────────────────────────────────────────────────────
+
+@overflow(wrap)
+fn xorshift32(mut state: u32) -> u32 {
+    if state == 0u32 { state = 0x9e37_79b9u32 }
+    state ^= state << 13u32
+    state ^= state >> 17u32
+    state ^= state << 5u32
+    state
+}
+
+@overflow(wrap)
+fn hash_coords(x: u32, y: u32, seed: u32) -> u32 {
+    let h: u32 = seed ^ (x * 0x27d4_eb2du32) ^ (y * 0x1656_67b1u32)
+    xorshift32(mut h)
+}
+
+// ── Cell helpers ────────────────────────────────────────────────────────────────────────────────
+
+fn cell_idx(x: u32, y: u32, w: u32) -> u64 {
+    y.to_u64() * w.to_u64() + x.to_u64()
+}
+
+fn buffers_valid(w: u32, h: u32, cells_len: u64, meta_len: u64, stamp_len: u64) -> bool {
+    if w == 0u32 || h == 0u32 { return false }
+    let n: u64 = w.to_u64() * h.to_u64()
+    cells_len >= n && meta_len >= n && stamp_len >= n
+}
+
+fn set_cell(mut cells: [u8], mut meta: [u8], idx: u64, mat: Material, shade: u8) {
+    cells[idx] = mat
+    meta[idx] = shade
+}
+
+fn swap_cells(mut cells: [u8], mut meta: [u8], mut stamp: [u8], a: u64, b: u64, tick_tag: u8) {
+    let tmp_m = cells[a]
+    let tmp_d = meta[a]
+    cells[a] = cells[b]
+    meta[a] = meta[b]
+    cells[b] = tmp_m
+    meta[b] = tmp_d
+    stamp[a] = tick_tag
+    stamp[b] = tick_tag
+}
+
+// ── Color rendering (RGBA8 straight into linear memory) ─────────────────────────────────────────
+
+fn write_rgba(mut pixels: [u8], idx: u64, r: u8, g: u8, b: u8) {
+    let p: u64 = idx * 4u64
+    pixels[p] = r
+    pixels[p + 1u64] = g
+    pixels[p + 2u64] = b
+    pixels[p + 3u64] = 255u8
+}
+
+fn render_cell(mut pixels: [u8], idx: u64, mat: u8, meta_val: u8, tick: u32) {
+    let s: u8 = meta_val & 3u8
+    match mat {
+        1 => match s {
+            0 => write_rgba(mut pixels, idx, 232u8, 198u8, 118u8)
+            1 => write_rgba(mut pixels, idx, 222u8, 184u8, 102u8)
+            2 => write_rgba(mut pixels, idx, 240u8, 208u8, 128u8)
+            _ => write_rgba(mut pixels, idx, 212u8, 172u8, 94u8)
+        }
+        2 => {
+            let shimmer: u8 = ((idx.to_u32() + tick) & 7u32).to_u8()
+            write_rgba(mut pixels, idx, 42u8 + s * 4u8, 128u8 + shimmer * 3u8, 232u8 + s * 4u8)
+        }
+        3 => match s {
+            0 => write_rgba(mut pixels, idx, 108u8, 112u8, 122u8)
+            1 => write_rgba(mut pixels, idx, 96u8, 100u8, 110u8)
+            2 => write_rgba(mut pixels, idx, 122u8, 126u8, 136u8)
+            _ => write_rgba(mut pixels, idx, 88u8, 92u8, 102u8)
+        }
+        4 => match s {
+            0 => write_rgba(mut pixels, idx, 138u8, 86u8, 48u8)
+            1 => write_rgba(mut pixels, idx, 122u8, 74u8, 40u8)
+            2 => write_rgba(mut pixels, idx, 152u8, 96u8, 54u8)
+            _ => write_rgba(mut pixels, idx, 112u8, 68u8, 36u8)
+        }
+        5 => {
+            let heat: u8 = meta_val
+            if heat > 170u8 {
+                write_rgba(mut pixels, idx, 255u8, 242u8, 160u8)
+            } else if heat > 90u8 {
+                write_rgba(mut pixels, idx, 255u8, 146u8, 36u8)
+            } else {
+                write_rgba(mut pixels, idx, 212u8, 64u8, 28u8)
+            }
+        }
+        _ => write_rgba(mut pixels, idx, 15u8, 17u8, 23u8)
+    }
+}
+
+pub fn render_all(cells: [u8], meta: [u8], mut pixels: [u8], w: u32, h: u32, tick: u32) {
+    let n: u64 = w.to_u64() * h.to_u64()
+    if cells.len() < n || meta.len() < n || pixels.len() < n * 4u64 { return }
+    for idx in 0..n {
+        render_cell(mut pixels, idx, cells[idx], meta[idx], tick)
+    }
+}
+
+// ── Public Simulation Operations ────────────────────────────────────────────────────────────────
+
+pub fn clear_grid(mut cells: [u8], mut meta: [u8], mut stamp: [u8], mut pixels: [u8], w: u32, h: u32) {
+    if !buffers_valid(w, h, cells.len(), meta.len(), stamp.len()) { return }
+    let n: u64 = w.to_u64() * h.to_u64()
+    if pixels.len() < n * 4u64 { return }
+    for idx in 0..n {
+        cells[idx] = MAT_EMPTY
+        meta[idx] = 0u8
+        stamp[idx] = 0u8
+        write_rgba(mut pixels, idx, 15u8, 17u8, 23u8)
+    }
+}
+
+pub fn paint_disc(
+    mut cells: [u8],
+    mut meta: [u8],
+    w: u32,
+    h: u32,
+    cx: i32,
+    cy: i32,
+    radius: BrushRadius,
+    mat: Material,
+    seed: u32,
+) {
+    let n: u64 = w.to_u64() * h.to_u64()
+    if cells.len() < n || meta.len() < n || w == 0u32 || h == 0u32 { return }
+    let r: i32 = radius.to_i32()
+    let r2: i32 = r * r
+    let rng: u32 = seed
+    let dy: i32 = -r
+    while dy <= r {
+        let py: i32 = cy + dy
+        if py >= 0 && py < h.to_i32() {
+            let dx: i32 = -r
+            while dx <= r {
+                let px: i32 = cx + dx
+                if px >= 0 && px < w.to_i32() && (dx * dx + dy * dy <= r2) {
+                    rng = xorshift32(mut rng)
+                    let idx = cell_idx(px.to_u32(), py.to_u32(), w)
+                    if mat == MAT_EMPTY {
+                        set_cell(mut cells, mut meta, idx, MAT_EMPTY, 0u8)
+                    } else if mat == MAT_SAND {
+                        // Sparse grain scatter feels much more natural when pouring.
+                        if radius <= 1u32 || (rng & 3u32) != 0u32 {
+                            if cells[idx] == MAT_EMPTY || cells[idx] == MAT_WATER {
+                                set_cell(mut cells, mut meta, idx, MAT_SAND, (rng & 3u32).to_u8())
+                            }
+                        }
+                    } else if mat == MAT_FIRE {
+                        let life: u8 = (110u32 + (rng % 140u32)).to_u8()
+                        if cells[idx] != MAT_STONE && cells[idx] != MAT_WATER {
+                            set_cell(mut cells, mut meta, idx, MAT_FIRE, life)
+                        }
+                    } else {
+                        if cells[idx] == MAT_EMPTY || mat == MAT_STONE || mat == MAT_WOOD {
+                            set_cell(mut cells, mut meta, idx, mat, (rng & 3u32).to_u8())
+                        }
+                    }
+                }
+                dx += 1
+            }
+        }
+        dy += 1
+    }
+}
+
+fn step_sand(mut cells: [u8], mut meta: [u8], mut stamp: [u8], x: u32, y: u32, w: u32, h: u32, tick_tag: u8, rng: u32) {
+    if y + 1u32 >= h { return }
+    let idx = cell_idx(x, y, w)
+    let below = cell_idx(x, y + 1u32, w)
+    if cells[below] == MAT_EMPTY || cells[below] == MAT_WATER || cells[below] == MAT_FIRE {
+        swap_cells(mut cells, mut meta, mut stamp, idx, below, tick_tag)
+        return
+    }
+    let left_first: bool = (rng & 1u32) == 0u32
+    let first_ok: bool = if left_first { x > 0u32 } else { x + 1u32 < w }
+    let second_ok: bool = if left_first { x + 1u32 < w } else { x > 0u32 }
+    if first_ok {
+        let nx = if left_first { x - 1u32 } else { x + 1u32 }
+        let d = cell_idx(nx, y + 1u32, w)
+        if cells[d] == MAT_EMPTY || cells[d] == MAT_WATER {
+            swap_cells(mut cells, mut meta, mut stamp, idx, d, tick_tag)
+            return
+        }
+    }
+    if second_ok {
+        let nx = if left_first { x + 1u32 } else { x - 1u32 }
+        let d = cell_idx(nx, y + 1u32, w)
+        if cells[d] == MAT_EMPTY || cells[d] == MAT_WATER {
+            swap_cells(mut cells, mut meta, mut stamp, idx, d, tick_tag)
+        }
+    }
+}
+
+fn step_water(mut cells: [u8], mut meta: [u8], mut stamp: [u8], x: u32, y: u32, w: u32, h: u32, tick_tag: u8, rng: u32) {
+    let idx = cell_idx(x, y, w)
+    if y + 1u32 < h {
+        let below = cell_idx(x, y + 1u32, w)
+        if cells[below] == MAT_EMPTY {
+            swap_cells(mut cells, mut meta, mut stamp, idx, below, tick_tag)
+            return
+        }
+    }
+    let left_first: bool = (rng & 1u32) == 0u32
+    if y + 1u32 < h {
+        let first_ok: bool = if left_first { x > 0u32 } else { x + 1u32 < w }
+        let second_ok: bool = if left_first { x + 1u32 < w } else { x > 0u32 }
+        if first_ok {
+            let nx = if left_first { x - 1u32 } else { x + 1u32 }
+            let d = cell_idx(nx, y + 1u32, w)
+            if cells[d] == MAT_EMPTY {
+                swap_cells(mut cells, mut meta, mut stamp, idx, d, tick_tag)
+                return
+            }
+        }
+        if second_ok {
+            let nx = if left_first { x + 1u32 } else { x - 1u32 }
+            let d = cell_idx(nx, y + 1u32, w)
+            if cells[d] == MAT_EMPTY {
+                swap_cells(mut cells, mut meta, mut stamp, idx, d, tick_tag)
+                return
+            }
+        }
+    }
+    let first_ok: bool = if left_first { x > 0u32 } else { x + 1u32 < w }
+    let second_ok: bool = if left_first { x + 1u32 < w } else { x > 0u32 }
+    if first_ok {
+        let nx = if left_first { x - 1u32 } else { x + 1u32 }
+        let s = cell_idx(nx, y, w)
+        if cells[s] == MAT_EMPTY {
+            swap_cells(mut cells, mut meta, mut stamp, idx, s, tick_tag)
+            return
+        }
+    }
+    if second_ok {
+        let nx = if left_first { x + 1u32 } else { x - 1u32 }
+        let s = cell_idx(nx, y, w)
+        if cells[s] == MAT_EMPTY {
+            swap_cells(mut cells, mut meta, mut stamp, idx, s, tick_tag)
+        }
+    }
+}
+
+fn try_ignite(mut cells: [u8], mut meta: [u8], mut stamp: [u8], idx: u64, tick_tag: u8, rng: u32) {
+    if cells[idx] == MAT_WOOD && (rng & 31u32) == 0u32 {
+        set_cell(mut cells, mut meta, idx, MAT_FIRE, (150u32 + (rng % 95u32)).to_u8())
+        stamp[idx] = tick_tag
+    } else if cells[idx] == MAT_WATER {
+        // Water extinguishes neighbor contact gently via caller.
+    }
+}
+
+fn step_fire(mut cells: [u8], mut meta: [u8], mut stamp: [u8], x: u32, y: u32, w: u32, h: u32, tick_tag: u8, rng: u32) {
+    let idx = cell_idx(x, y, w)
+    let decay: u8 = (6u32 + (rng % 10u32)).to_u8()
+    if meta[idx] <= decay {
+        set_cell(mut cells, mut meta, idx, MAT_EMPTY, 0u8)
+        stamp[idx] = tick_tag
+        return
+    }
+    meta[idx] -= decay
+
+    // Extinguish if touching water, ignite adjacent wood.
+    let wet: bool = false
+    if x > 0u32 {
+        let ni = cell_idx(x - 1u32, y, w)
+        if cells[ni] == MAT_WATER { wet = true } else { try_ignite(mut cells, mut meta, mut stamp, ni, tick_tag, rng) }
+    }
+    if x + 1u32 < w {
+        let ni = cell_idx(x + 1u32, y, w)
+        if cells[ni] == MAT_WATER { wet = true } else { try_ignite(mut cells, mut meta, mut stamp, ni, tick_tag, rng ^ 13u32) }
+    }
+    if y > 0u32 {
+        let ni = cell_idx(x, y - 1u32, w)
+        if cells[ni] == MAT_WATER { wet = true } else { try_ignite(mut cells, mut meta, mut stamp, ni, tick_tag, rng ^ 29u32) }
+    }
+    if y + 1u32 < h {
+        let ni = cell_idx(x, y + 1u32, w)
+        if cells[ni] == MAT_WATER { wet = true } else { try_ignite(mut cells, mut meta, mut stamp, ni, tick_tag, rng ^ 53u32) }
+    }
+    if wet {
+        set_cell(mut cells, mut meta, idx, MAT_EMPTY, 0u8)
+        stamp[idx] = tick_tag
+        return
+    }
+
+    // Flicker upward.
+    if y > 0u32 && (rng & 3u32) != 0u32 {
+        let drift: u32 = (rng >> 2u32) % 3u32
+        let nx = if drift == 0u32 && x > 0u32 {
+            x - 1u32
+        } else if drift == 2u32 && x + 1u32 < w {
+            x + 1u32
+        } else {
+            x
+        }
+        let up = cell_idx(nx, y - 1u32, w)
+        if cells[up] == MAT_EMPTY {
+            swap_cells(mut cells, mut meta, mut stamp, idx, up, tick_tag)
+        }
+    }
+}
+
+pub fn step_grid(mut cells: [u8], mut meta: [u8], mut stamp: [u8], mut pixels: [u8], w: u32, h: u32, tick: u32) {
+    if !buffers_valid(w, h, cells.len(), meta.len(), stamp.len()) { return }
+    let n: u64 = w.to_u64() * h.to_u64()
+    if pixels.len() < n * 4u64 { return }
+
+    // Odd tag in 1..=255 so zero-initialized `stamp` never collides with tick 0.
+    let tick_tag: u8 = ((tick % 254u32) + 1u32).to_u8()
+    let left_to_right: bool = (tick & 1u32) == 0u32
+
+    let yi: u32 = h
+    while yi > 0u32 {
+        yi -= 1u32
+        let y = yi
+        let xi: u32 = 0u32
+        while xi < w {
+            let x = if left_to_right { xi } else { w - 1u32 - xi }
+            let idx = cell_idx(x, y, w)
+            if stamp[idx] != tick_tag {
+                let mat = cells[idx]
+                if mat == MAT_SAND {
+                    let rng = hash_coords(x, y, tick)
+                    step_sand(mut cells, mut meta, mut stamp, x, y, w, h, tick_tag, rng)
+                } else if mat == MAT_WATER {
+                    let rng = hash_coords(x, y, tick ^ 0x55aa_55aau32)
+                    step_water(mut cells, mut meta, mut stamp, x, y, w, h, tick_tag, rng)
+                } else if mat == MAT_FIRE {
+                    let rng = hash_coords(x, y, tick ^ 0x3c6e_f372u32)
+                    step_fire(mut cells, mut meta, mut stamp, x, y, w, h, tick_tag, rng)
+                }
+            }
+            xi += 1u32
+        }
+    }
+
+    render_all(cells, meta, mut pixels, w, h, tick)
+}
+
+pub fn count_material(cells: [u8], w: u32, h: u32, mat: Material) -> u32 {
+    let n: u64 = w.to_u64() * h.to_u64()
+    if cells.len() < n { return 0u32 }
+    let count: u32 = 0u32
+    for idx in 0..n {
+        if cells[idx] == mat { count += 1u32 }
+    }
+    count
+}
+
+// ── Scene Presets (great for instant LinkedIn / X recordings!) ──────────────────────────────────
+
+fn draw_line(mut cells: [u8], mut meta: [u8], w: u32, h: u32, x0: i32, y0: i32, x1: i32, y1: i32, r: BrushRadius, mat: Material) {
+    let steps: i32 = 48
+    let i: i32 = 0
+    while i <= steps {
+        let px = x0 + (x1 - x0) * i / steps
+        let py = y0 + (y1 - y0) * i / steps
+        paint_disc(mut cells, mut meta, w, h, px, py, r, mat, (i.to_u32() * 977u32 + 17u32))
+        i += 1
+    }
+}
+
+pub fn load_preset(mut cells: [u8], mut meta: [u8], mut stamp: [u8], mut pixels: [u8], w: u32, h: u32, preset: u32) {
+    clear_grid(mut cells, mut meta, mut stamp, mut pixels, w, h)
+    let wi = w.to_i32()
+    let hi = h.to_i32()
+    let cx = wi / 2
+
+    if preset == 0u32 {
+        // Hourglass: stone funnel + pouring sand pile.
+        draw_line(mut cells, mut meta, w, h, cx - 34, hi / 4, cx - 4, hi / 2, 2u32, MAT_STONE)
+        draw_line(mut cells, mut meta, w, h, cx + 34, hi / 4, cx + 4, hi / 2, 2u32, MAT_STONE)
+        draw_line(mut cells, mut meta, w, h, cx - 44, hi - 14, cx + 44, hi - 14, 2u32, MAT_STONE)
+        draw_line(mut cells, mut meta, w, h, cx - 44, hi - 30, cx - 44, hi - 14, 2u32, MAT_STONE)
+        draw_line(mut cells, mut meta, w, h, cx + 44, hi - 30, cx + 44, hi - 14, 2u32, MAT_STONE)
+        let y: i32 = 10
+        while y < hi / 4 + 8 {
+            let x: i32 = cx - 22
+            while x <= cx + 22 {
+                let idx = cell_idx(x.to_u32(), y.to_u32(), w)
+                if ((x + y) & 1) == 0 && x >= 0 && x < wi && y >= 0 && y < hi {
+                    set_cell(mut cells, mut meta, idx, MAT_SAND, ((x * 3 + y) & 3).to_u8())
+                }
+                x += 1
+            }
+            y += 1
+        }
+    } else if preset == 1u32 {
+        // Basin: tiered waterfall pouring into a stone bowl with sand bank.
+        draw_line(mut cells, mut meta, w, h, cx - 46, hi / 3, cx - 8, hi / 3 + 10, 2u32, MAT_STONE)
+        draw_line(mut cells, mut meta, w, h, cx + 46, hi / 2, cx + 8, hi / 2 + 10, 2u32, MAT_STONE)
+        draw_line(mut cells, mut meta, w, h, 24, hi - 12, wi - 24, hi - 12, 2u32, MAT_STONE)
+        draw_line(mut cells, mut meta, w, h, 24, hi - 38, 24, hi - 12, 2u32, MAT_STONE)
+        draw_line(mut cells, mut meta, w, h, wi - 24, hi - 38, wi - 24, hi - 12, 2u32, MAT_STONE)
+        paint_disc(mut cells, mut meta, w, h, cx - 28, hi / 3 - 10, 10u32, MAT_WATER, 42u32)
+        paint_disc(mut cells, mut meta, w, h, cx - 18, hi / 3 - 12, 10u32, MAT_WATER, 99u32)
+        paint_disc(mut cells, mut meta, w, h, cx + 24, hi / 2 - 10, 9u32, MAT_SAND, 77u32)
+    } else {
+        // Campfire: stone hearth, wooden logs, flickering flames.
+        draw_line(mut cells, mut meta, w, h, cx - 40, hi - 18, cx + 40, hi - 18, 2u32, MAT_STONE)
+        draw_line(mut cells, mut meta, w, h, cx - 24, hi - 24, cx + 24, hi - 24, 3u32, MAT_WOOD)
+        draw_line(mut cells, mut meta, w, h, cx - 16, hi - 30, cx + 16, hi - 30, 3u32, MAT_WOOD)
+        paint_disc(mut cells, mut meta, w, h, cx - 8, hi - 38, 6u32, MAT_FIRE, 123u32)
+        paint_disc(mut cells, mut meta, w, h, cx + 8, hi - 38, 6u32, MAT_FIRE, 456u32)
+        paint_disc(mut cells, mut meta, w, h, cx, hi - 42, 7u32, MAT_FIRE, 789u32)
+    }
+
+    render_all(cells, meta, mut pixels, w, h, 0u32)
+}
+
+// ── WebAssembly C-ABI Exports ───────────────────────────────────────────────────────────────────
+
+@export("sand_clear")
+pub fn sand_clear(mut cells: [u8], mut meta: [u8], mut stamp: [u8], mut pixels: [u8], w: u32, h: u32) {
+    clear_grid(mut cells, mut meta, mut stamp, mut pixels, w, h)
+}
+
+@export("sand_paint")
+pub fn sand_paint(
+    mut cells: [u8],
+    mut meta: [u8],
+    mut pixels: [u8],
+    w: u32,
+    h: u32,
+    cx: i32,
+    cy: i32,
+    radius: u32,
+    mat: u32,
+    tick: u32,
+) {
+    let clamped_r: u32 = if radius < 1u32 { 1u32 } else if radius > 12u32 { 12u32 } else { radius }
+    let clamped_m: u8 = if mat > 5u32 { 0u8 } else { mat.to_u8() }
+    let .Some(br) = BrushRadius.check(clamped_r) else { return }
+    let .Some(m) = Material.check(clamped_m) else { return }
+    paint_disc(mut cells, mut meta, w, h, cx, cy, br, m, tick ^ 0x9e37_79b9u32)
+    render_all(cells, meta, mut pixels, w, h, tick)
+}
+
+@export("sand_step")
+pub fn sand_step(mut cells: [u8], mut meta: [u8], mut stamp: [u8], mut pixels: [u8], w: u32, h: u32, tick: u32) {
+    step_grid(mut cells, mut meta, mut stamp, mut pixels, w, h, tick)
+}
+
+@export("sand_preset")
+pub fn sand_preset(mut cells: [u8], mut meta: [u8], mut stamp: [u8], mut pixels: [u8], w: u32, h: u32, preset: u32) {
+    load_preset(mut cells, mut meta, mut stamp, mut pixels, w, h, preset)
+}
+
+@export("sand_count")
+pub fn sand_count(cells: [u8], w: u32, h: u32, mat: u32) -> u32 {
+    if mat > 5u32 { return 0u32 }
+    let .Some(m) = Material.check(mat.to_u8()) else { return 0u32 }
+    count_material(cells, w, h, m)
+}
+
+/// Keep-alive root anchor so cdylib linking retains every `@export` symbol.
+@export("sand_root")
+pub fn sand_root(flag: u32) -> u32 {
+    if flag == 0x5341_4e44u32 {
+        let cells: [u8; 4] = [0u8, 0u8, 0u8, 0u8]
+        let meta: [u8; 4] = [0u8, 0u8, 0u8, 0u8]
+        let stamp: [u8; 4] = [0u8, 0u8, 0u8, 0u8]
+        let pixels: [u8; 16] = [
+            0u8, 0u8, 0u8, 0u8, 0u8, 0u8, 0u8, 0u8,
+            0u8, 0u8, 0u8, 0u8, 0u8, 0u8, 0u8, 0u8,
+        ]
+        sand_clear(mut cells, mut meta, mut stamp, mut pixels, 2u32, 2u32)
+        sand_paint(mut cells, mut meta, mut pixels, 2u32, 2u32, 0, 0, 1u32, 1u32, 0u32)
+        sand_step(mut cells, mut meta, mut stamp, mut pixels, 2u32, 2u32, 1u32)
+        sand_preset(mut cells, mut meta, mut stamp, mut pixels, 2u32, 2u32, 0u32)
+        let _ = sand_count(cells, 2u32, 2u32, 1u32)
+    }
+    0x5341_4e44u32
+}
