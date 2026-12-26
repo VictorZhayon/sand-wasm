@@ -48,8 +48,19 @@ fn buffers_valid(w: u32, h: u32, cells_len: u64, meta_len: u64, stamp_len: u64) 
     cells_len >= n && meta_len >= n && stamp_len >= n
 }
 
+fn mat_id(mat: Material) -> u8 {
+    match mat {
+        0 => 0u8
+        1 => 1u8
+        2 => 2u8
+        3 => 3u8
+        4 => 4u8
+        5 => 5u8
+    }
+}
+
 fn set_cell(mut cells: [u8], mut meta: [u8], idx: u64, mat: Material, shade: u8) {
-    cells[idx] = mat.to_u8()
+    cells[idx] = mat_id(mat)
     meta[idx] = shade
 }
 
