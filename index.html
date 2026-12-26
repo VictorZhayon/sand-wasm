@@ -338,16 +338,14 @@
       return `${(n / 1024).toFixed(1)} KB`;
     }
 
-    async function loadMeta(rawLen) {
+    async function loadMeta() {
       try {
         const res = await fetch("./wasm-meta.json", { cache: "no-store" });
         if (res.ok) {
-          const meta = await res.json();
-          sizeBadge.innerHTML = `wasm: <strong>${fmtBytes(meta.gzipBytes)}</strong> gz (${fmtBytes(meta.rawBytes)} raw)`;
-          return;
+          return await res.json();
         }
       } catch {}
-      sizeBadge.innerHTML = `wasm: <strong>${fmtBytes(rawLen)}</strong> raw`;
+      return null;
     }
 
     function showError(msg, cmd) {
@@ -358,9 +356,11 @@
     }
 
     async function boot() {
+      const meta = await loadMeta();
+      const wasmUrl = meta ? `./sand.wasm?v=${meta.rawBytes}-${meta.gzipBytes}` : "./sand.wasm";
       let bytes;
       try {
-        const res = await fetch("./sand.wasm");
+        const res = await fetch(wasmUrl, { cache: "no-cache" });
         if (!res.ok) {
           showError("Compile the pure Blood Wasm module first on Ubuntu/WSL or via GitHub Actions:", "./build.sh");
           return;
@@ -371,7 +371,11 @@
         return;
       }
 
-      await loadMeta(bytes.byteLength);
+      if (meta && meta.rawBytes === bytes.byteLength) {
+        sizeBadge.innerHTML = `wasm: <strong>${fmtBytes(meta.gzipBytes)}</strong> gz (${fmtBytes(meta.rawBytes)} raw)`;
+      } else {
+        sizeBadge.innerHTML = `wasm: <strong>${fmtBytes(bytes.byteLength)}</strong> raw`;
+      }
 
       const { instance } = await WebAssembly.instantiate(bytes, {});
       const ex = instance.exports;
