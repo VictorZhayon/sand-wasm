@@ -6,6 +6,10 @@ on:
   pull_request:
   workflow_dispatch:
 
+concurrency:
+  group: build-wasm-${{ github.ref }}
+  cancel-in-progress: true
+
 permissions:
   contents: write
 
@@ -21,11 +25,31 @@ jobs:
           sudo apt-get update -qq
           sudo apt-get install -y -qq clang lld
 
+      - name: Cache Blood toolchain
+        id: blood-cache
+        uses: actions/cache@v4
+        with:
+          path: ~/.blood
+          key: blood-linux-x86_64-v0.0.24
+
       - name: Install Blood compiler
+        if: steps.blood-cache.outputs.cache-hit != 'true'
+        env:
+          GH_TOKEN: ${{ github.token }}
         run: |
-          curl -fsSLO https://github.com/anomalyco/blood/raw/HEAD/tools/install/install.sh
-          sh install.sh
-          echo "$HOME/.blood/bin" >> "$GITHUB_PATH"
+          for attempt in 1 2 3; do
+            if curl -fsSLO https://github.com/anomalyco/blood/raw/HEAD/tools/install/install.sh && sh install.sh; then
+              rm -f install.sh
+              break
+            fi
+            echo "Install attempt $attempt failed; retrying in 5s..."
+            rm -f install.sh
+            sleep 5
+          done
+          test -x "$HOME/.blood/bin/blood"
+
+      - name: Add Blood to PATH
+        run: echo "$HOME/.blood/bin" >> "$GITHUB_PATH"
 
       - name: Check, test, and compile sand.wasm
         id: build
