@@ -1,0 +1,76 @@
+/// Property-based and invariant tests for `sand.blood`.
+namespace sand
+
+fn make_grid(w: u32, h: u32) -> (Vec<u8>, Vec<u8>, Vec<u8>, Vec<u8>) {
+    let n: u64 = w.to_u64() * h.to_u64()
+    (
+        Vec.filled<u8>(n, 0u8),
+        Vec.filled<u8>(n, 0u8),
+        Vec.filled<u8>(n, 0u8),
+        Vec.filled<u8>(n * 4u64, 0u8),
+    )
+}
+
+test "refinement types validate material and brush bounds" {
+    assert Material.check(0u8) is .Some(_)
+    assert Material.check(5u8) is .Some(_)
+    assert Material.check(6u8) is .None
+    assert BrushRadius.check(1u32) is .Some(_)
+    assert BrushRadius.check(12u32) is .Some(_)
+    assert BrushRadius.check(0u32) is .None
+    assert BrushRadius.check(13u32) is .None
+}
+
+test "single sand grain falls to the bottom row" {
+    let w: u32 = 8u32
+    let h: u32 = 8u32
+    let (cells, meta, stamp, pixels) = make_grid(w, h)
+    cells[cell_idx(4u32, 0u32, w)] = MAT_SAND
+    for t in 0..16u32 {
+        step_grid(mut cells.items, mut meta.items, mut stamp.items, mut pixels.items, w, h, t)
+    }
+    assert cells[cell_idx(4u32, 7u32, w)] == MAT_SAND
+    assert count_material(cells.items, w, h, MAT_SAND) == 1u32
+}
+
+test "sand and stone conserve count across random ticks" (seed: u64, mut random: std.Tape) {
+    let w: u32 = 24u32
+    let h: u32 = 18u32
+    let (cells, meta, stamp, pixels) = make_grid(w, h)
+
+    // Floor and walls of stone.
+    draw_line(mut cells.items, mut meta.items, w, h, 0, h.to_i32() - 1, w.to_i32() - 1, h.to_i32() - 1, 1u32, MAT_STONE)
+    let stones_before = count_material(cells.items, w, h, MAT_STONE)
+
+    let strokes = random.pick(8)
+    for i in 0..strokes {
+        let px = random.pick(w.to_u64()).to_i32()
+        let py = random.pick((h - 2u32).to_u64()).to_i32()
+        let r = 1u32 + random.pick(3).to_u32()
+        let mat = if (i & 1u64) == 0u64 { MAT_SAND } else { MAT_WATER }
+        paint_disc(mut cells.items, mut meta.items, w, h, px, py, r, mat, seed.to_u32() + i.to_u32())
+    }
+
+    let sand_before = count_material(cells.items, w, h, MAT_SAND)
+    let water_before = count_material(cells.items, w, h, MAT_WATER)
+
+    for t in 0..20u32 {
+        step_grid(mut cells.items, mut meta.items, mut stamp.items, mut pixels.items, w, h, t)
+    }
+
+    assert count_material(cells.items, w, h, MAT_STONE) == stones_before
+    assert count_material(cells.items, w, h, MAT_SAND) == sand_before
+    assert count_material(cells.items, w, h, MAT_WATER) == water_before
+}
+
+test "fire eventually burns out without leaving dangling cells" {
+    let w: u32 = 12u32
+    let h: u32 = 12u32
+    let (cells, meta, stamp, pixels) = make_grid(w, h)
+    paint_disc(mut cells.items, mut meta.items, w, h, 6, 6, 2u32, MAT_FIRE, 1234u32)
+    assert count_material(cells.items, w, h, MAT_FIRE) > 0u32
+    for t in 0..80u32 {
+        step_grid(mut cells.items, mut meta.items, mut stamp.items, mut pixels.items, w, h, t)
+    }
+    assert count_material(cells.items, w, h, MAT_FIRE) == 0u32
+}
