@@ -69,7 +69,7 @@ test "sand and stone conserve count across random ticks" (seed: u64, mut random:
         let py = random.pick((h - 2u32).to_u64()).to_i32()
         let r = 1u32 + random.pick(3).to_u32()
         let .Some(br) = BrushRadius.check(r) else { continue }
-        let mat = if (i & 1u64) == 0u64 { MAT_SAND } else { MAT_WATER }
+        let mat: Material = if (i & 1u64) == 0u64 { MAT_SAND } else { MAT_WATER }
         paint_disc(
             mut cells.items.slice_mut(0u64, n),
             mut meta.items.slice_mut(0u64, n),
